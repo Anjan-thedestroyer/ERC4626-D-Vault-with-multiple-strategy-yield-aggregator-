@@ -445,4 +445,12 @@ contract Vault is ERC4626, Ownable, ReentrancyGuard {
         );
         strategies[activeStrategyId].withdraw(amount);
     }
+
+
+    /// @notice Adds virtual shares to mitigate ERC-4626 inflation attacks.
+    /// @dev Shares have 3 additional decimals compared with the underlying asset.
+    function _decimalsOffset() internal pure override returns (uint8) {
+        return 3;
+    }
+
 }

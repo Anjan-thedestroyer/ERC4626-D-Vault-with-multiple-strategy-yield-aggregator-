@@ -9,6 +9,7 @@ import {Strategy} from "../src/Strategy.sol";
 import {Token} from "../src/Token.sol";
 import {IStrategy} from "../src/Vault.sol";
 import {ReentrancyAttacker} from "../src/ReentrantAttack.sol";
+import {StdInvariant} from "forge-std/StdInvariant.sol";
 contract vaultAggregatorTest is Test{
     Vault public vault;
     Strategy public strategy1;
@@ -92,20 +93,26 @@ contract vaultAggregatorTest is Test{
         assertEq(vault.balanceOf(user2), shares);
         assertEq(vault.totalSupply(), PrevShare + shares);
     }
-    function testRedeem() public{
+    function testRedeem() public {
         _deposit();
-        uint256 PrevShare = vault.totalSupply();
-        uint256 PrevAssets = vault.totalAssets();
-        uint256 user = vault.balanceOf(user1);
-        uint256 shares = 15 ether;
-        uint256 assets = vault.previewRedeem(shares);
+
+        uint256 prevShare = vault.totalSupply();
+        uint256 prevAssets = vault.totalAssets();
+        uint256 userSharesBefore = vault.balanceOf(user1);
+
+        // Redeem shares worth approximately 15 underlying tokens.
+        uint256 shares = vault.previewDeposit(15 ether);
+        uint256 expectedAssets = vault.previewRedeem(shares);
+
         vm.startPrank(user1);
-        vault.redeem(shares, user2, user1);
+        uint256 assetsReceived = vault.redeem(shares, user2, user1);
         vm.stopPrank();
-        assertEq(vault.totalAssets(), PrevAssets - assets);
-        assertEq(vault.totalSupply(),PrevShare - shares);
-        assertEq(token.balanceOf(user2), shares);
-        assertEq(vault.balanceOf(user1), user - shares);
+
+        assertEq(assetsReceived, expectedAssets);
+        assertEq(vault.totalAssets(), prevAssets - assetsReceived);
+        assertEq(vault.totalSupply(), prevShare - shares);
+        assertEq(token.balanceOf(user2), assetsReceived);
+        assertEq(vault.balanceOf(user1), userSharesBefore - shares);
     }
     function testInvest() public {    
         _deposit();
@@ -530,35 +537,68 @@ contract vaultAggregatorTest is Test{
         
         assertLt(share1, share);
     }
-    function testFuzz_DepositWithdraw(uint256 amount) public{
-        amount = bound(amount, 1 ether, 10000000000 ether);
-        deal(address(token),user1, amount);
-        vm.startPrank(user1);
-        token.approve(address(vault), amount);
-        vault.deposit(amount, user1);
-        assertEq(vault.balanceOf(user1), amount);
-        vault.withdraw(amount, user1, user1);
+    function testFuzz_DepositWithdraw(uint256 amount) public {
+    amount = bound(amount, 1 ether, 10000000000 ether);
+
+    deal(address(token), user1, amount);
+
+    vm.startPrank(user1);
+    token.approve(address(vault), amount);
+
+    uint256 shares = vault.deposit(amount, user1);
+
+    assertEq(vault.balanceOf(user1), shares);
+    assertGt(shares, amount);
+
+    vault.withdraw(amount, user1, user1);
+
+    assertEq(vault.balanceOf(user1), 0);
         assertEq(vault.totalAssets(), 0);
+
+        vm.stopPrank();
     }
-    function testFuzz_MultiUserProportional(uint256 a, uint256 b) public{
+    function testFuzz_MultiUserProportional(uint256 a, uint256 b) public {
         a = bound(a, 1 ether, 1000 ether);
         b = bound(b, 1 ether, 1000 ether);
-        deal(address(token),user1,a);
-        deal(address(token),user2,b);
 
+        deal(address(token), user1, a);
+        deal(address(token), user2, b);
+
+        // User 1 deposits.
         vm.startPrank(user1);
         token.approve(address(vault), a);
-        vault.deposit(a, user1);
-        assertEq(vault.balanceOf(user1), a);
+
+        uint256 sharesA = vault.deposit(a, user1);
+
+        assertEq(vault.balanceOf(user1), sharesA);
+        assertGt(sharesA, 0);
+
         vm.stopPrank();
 
+        // User 2 deposits.
         vm.startPrank(user2);
         token.approve(address(vault), b);
-        vault.deposit(b, user2);
-        assertEq(vault.balanceOf(user2), b);
-        vault.withdraw(b, user2, user2);
-        vm.stopPrank();
 
+        uint256 sharesB = vault.deposit(b, user2);
+
+        assertEq(vault.balanceOf(user2), sharesB);
+        assertGt(sharesB, 0);
+
+        // Record balances before withdrawal.
+        uint256 assetsBefore = token.balanceOf(user2);
+        uint256 sharesBefore = vault.balanceOf(user2);
+
+        // ERC-4626 withdraw returns shares burned.
+        uint256 sharesBurned = vault.withdraw(b, user2, user2);
+
+        // Verify shares burned.
+        assertEq(sharesBurned, sharesBefore);
+        assertEq(vault.balanceOf(user2), 0);
+
+        // Verify actual underlying assets received.
+        assertEq(token.balanceOf(user2), assetsBefore + b);
+
+        vm.stopPrank();
     }
     function testFuzz_ProfitDistribution(uint256 profit) public {
         profit = bound(profit, 1 ether, 10000 ether);
@@ -691,76 +731,310 @@ contract vaultAggregatorTest is Test{
 
         vm.stopPrank();
     }
-    function invariant_TotalAssetsConsistency() public {
-        uint256 total;
-        total += token.balanceOf(address(vault));
 
-        for (uint256 i = 0; i < 3; i++) {
-            total += IStrategy(address(vault.strategies(i)))
-                .totalAssets(address(vault));
-        }
+    function testInflationAttackMitigatedByDecimalsOffset() public {
+        address attacker = address(0xA11CE);
+        address victim = address(0xB0B);
 
-        assertEq(vault.totalAssets(), total);
-    }  
-    function invariant_StrategyBalanceMatchesAccounting() public {
-        for (uint256 i = 0; i < 3; i++) {
-            address strat = address(vault.strategies(i));
+        uint256 attackerDeposit = 1;
+        uint256 donation = 100 ether;
+        uint256 victimDeposit = 1 ether;
 
-            uint256 reported = IStrategy(strat).totalAssets(address(vault));
-            uint256 actual = token.balanceOf(strat);
+        token.mint(attacker, attackerDeposit + donation);
+        token.mint(victim, victimDeposit);
 
-            assertEq(reported, actual);
-        }
+        // Attacker makes a minimal initial deposit.
+        vm.startPrank(attacker);
+        token.approve(address(vault), attackerDeposit);
+        vault.deposit(attackerDeposit, attacker);
+
+        // Attacker donates assets directly to inflate the share price.
+        token.transfer(address(vault), donation);
+        vm.stopPrank();
+
+        // Victim deposits after the donation.
+        vm.startPrank(victim);
+        token.approve(address(vault), victimDeposit);
+
+        uint256 victimShares = vault.deposit(
+            victimDeposit,
+            victim
+        );
+        vm.stopPrank();
+
+        // Victim must receive non-zero shares.
+        assertGt(victimShares, 0);
+        assertGt(vault.balanceOf(victim), 0);
+
+        // Victim's shares must retain non-zero asset value.
+        assertGt(vault.convertToAssets(victimShares), 0);
     }
-    function invariant_MaxWithdrawSafe() public {
-        uint256 max = vault.maxWithdraw(user1);
-        assertLe(max, vault.totalAssets());
-    }
-    function invariant_SupplyBackedByAssets() public {
-        if (vault.totalSupply() == 0) return;
 
-        uint256 assets = vault.totalAssets();
-        uint256 supply = vault.totalSupply();
 
-        assertGt(assets * 1e18 / supply, 0);
-    }
-    function invariant_NonNegativeAssets() public {
-        assertGe(vault.totalAssets(), 0);
-    }
-
-    function invariant_RebalanceSelectsBest() public {
-        vault.rebalance();
-        uint256 bestId = vault.activeStrategyId();
-        int256 bestScore = type(int256).min;
-        for (uint256 i = 0; i < 3; i++) {
-            int256 score =
-                int256(IStrategy(address(vault.strategies(i))).apy()) +
-                int256(IStrategy(address(vault.strategies(i))).liquidityScore()) -
-                int256(IStrategy(address(vault.strategies(i))).riskScore()) -
-                int256(IStrategy(address(vault.strategies(i))).cost());
-
-            if (score > bestScore) {
-                bestScore = score;
-            }
-        }
-
-        int256 activeScore =
-            int256(IStrategy(address(vault.strategies(bestId))).apy()) +
-            int256(IStrategy(address(vault.strategies(bestId))).liquidityScore()) -
-            int256(IStrategy(address(vault.strategies(bestId))).riskScore()) -
-            int256(IStrategy(address(vault.strategies(bestId))).cost());
-
-        assertEq(activeScore, bestScore);
-    }
-    function invariant_TotalSystemBalance() public {
-        uint256 total;
-
-        total += token.balanceOf(address(vault));
-
-        for (uint256 i = 0; i < 3; i++) {
-            total += token.balanceOf(address(vault.strategies(i)));
-        }
-
-        assertEq(total, vault.totalAssets());
 }
+
+contract VaultInvariantHandler is Test {
+    Vault public vault;
+    Token public token;
+
+    Strategy public strategy1;
+    Strategy public strategy2;
+    Strategy public strategy3;
+
+    address[] public actors;
+
+    constructor(
+        Vault _vault,
+        Token _token,
+        Strategy _strategy1,
+        Strategy _strategy2,
+        Strategy _strategy3
+    ) {
+        vault = _vault;
+        token = _token;
+
+        strategy1 = _strategy1;
+        strategy2 = _strategy2;
+        strategy3 = _strategy3;
+
+        actors.push(address(0xA1));
+        actors.push(address(0xA2));
+        actors.push(address(0xA3));
+        actors.push(address(0xA4));
+    }
+
+    function deposit(uint256 actorSeed, uint256 amount) external {
+        address user = actors[actorSeed % actors.length];
+
+        amount = bound(amount, 1, 1000 ether);
+
+        deal(address(token), user, token.balanceOf(user) + amount);
+
+        vm.startPrank(user);
+
+        token.approve(address(vault), type(uint256).max);
+
+        vault.deposit(amount, user);
+
+        vm.stopPrank();
+    }
+
+    function withdraw(uint256 actorSeed, uint256 amount) external {
+        address user = actors[actorSeed % actors.length];
+
+        uint256 maxAssets = vault.maxWithdraw(user);
+
+        if (maxAssets == 0) return;
+
+        amount = bound(amount, 1, maxAssets);
+
+        vm.prank(user);
+        vault.withdraw(amount, user, user);
+    }
+
+    function redeem(uint256 actorSeed, uint256 shares) external {
+        address user = actors[actorSeed % actors.length];
+
+        uint256 userShares = vault.balanceOf(user);
+
+        if (userShares == 0) return;
+
+        shares = bound(shares, 1, userShares);
+
+        vm.prank(user);
+        vault.redeem(shares, user, user);
+    }
+
+    function invest() external {
+        if (token.balanceOf(address(vault)) == 0) return;
+
+        vm.prank(vault.owner());
+        vault.invest();
+    }
+
+    function rebalance() external {
+        vault.rebalance();
+    }
+
+    function simulateProfit(uint256 profit) external {
+        uint256 strategyId = vault.activeStrategyId();
+
+        address strategy = address(vault.strategies(strategyId));
+
+        uint256 invested = IStrategy(strategy).totalAssets(address(vault));
+
+        if (invested == 0) return;
+
+        profit = bound(profit, 0, 100 ether);
+
+        vm.prank(address(vault));
+        Strategy(strategy).simulateProfit(profit);
+    }
+
+    function simulateLoss(uint256 loss) external {
+        uint256 strategyId = vault.activeStrategyId();
+
+        address strategy = address(vault.strategies(strategyId));
+
+        uint256 invested = IStrategy(strategy).totalAssets(address(vault));
+
+        if (invested == 0) return;
+
+        loss = bound(loss, 0, invested);
+
+        vm.prank(address(vault));
+        Strategy(strategy).simulateLoss(loss);
+    }
+
+    function advanceTime(uint256 time) external {
+        time = bound(time, 1, 30 days);
+
+        vm.warp(block.timestamp + time);
+    }
+}
+
+contract VaultInvariantTest is StdInvariant, Test {
+    Vault public vault;
+    Token public token;
+
+    Strategy public strategy1;
+    Strategy public strategy2;
+    Strategy public strategy3;
+
+    VaultInvariantHandler public handler;
+
+    function setUp() public {
+        token = new Token();
+
+        vault = new Vault(
+            IERC20(address(token)),
+            "Vault share",
+            "VSH",
+            200
+        );
+
+        strategy1 = new Strategy(
+            IERC20(address(token)),
+            address(vault),
+            5,
+            1,
+            9,
+            1
+        );
+
+        strategy2 = new Strategy(
+            IERC20(address(token)),
+            address(vault),
+            10,
+            5,
+            6,
+            2
+        );
+
+        strategy3 = new Strategy(
+            IERC20(address(token)),
+            address(vault),
+            20,
+            10,
+            3,
+            5
+        );
+
+        IStrategy[3] memory strategies = [
+            IStrategy(address(strategy1)),
+            IStrategy(address(strategy2)),
+            IStrategy(address(strategy3))
+        ];
+
+        vault.setStrategies(strategies);
+
+        handler = new VaultInvariantHandler(
+            vault,
+            token,
+            strategy1,
+            strategy2,
+            strategy3
+        );
+
+        targetContract(address(handler));
+    }
+
+    // INVARIANT 1:
+    // Outstanding shares must always be backed by reported assets.
+    function invariant_ShareValueNeverExceedsTotalAssets() public view {
+        uint256 totalAssets = vault.totalAssets();
+
+        uint256 totalSupply = vault.totalSupply();
+
+        uint256 shareValue = vault.convertToAssets(totalSupply);
+
+        assertGe(totalAssets, shareValue);
+    }
+
+    // INVARIANT 2:
+    // totalAssets must equal idle assets plus all strategy balances.
+    function invariant_TotalAssetsAccountingIsCorrect() public view {
+        uint256 expectedAssets = token.balanceOf(address(vault));
+
+        for (uint256 i = 0; i < 3; i++) {
+            expectedAssets += IStrategy(
+                address(vault.strategies(i))
+            ).totalAssets(address(vault));
+        }
+
+        assertEq(vault.totalAssets(), expectedAssets);
+    }
+
+    // INVARIANT 3:
+    // No individual user's share value can exceed total vault assets.
+    function invariant_UserSharesAreBacked() public view {
+        uint256 totalAssets = vault.totalAssets();
+
+        address[4] memory users = [
+            address(0xA1),
+            address(0xA2),
+            address(0xA3),
+            address(0xA4)
+        ];
+
+        for (uint256 i = 0; i < users.length; i++) {
+            uint256 shares = vault.balanceOf(users[i]);
+
+            uint256 userAssetValue = vault.convertToAssets(shares);
+
+            assertLe(userAssetValue, totalAssets);
+        }
+    }
+
+    // INVARIANT 4:
+    // The vault must never report more withdrawable assets than it owns.
+    function invariant_MaxWithdrawNeverExceedsTotalAssets() public view {
+        address[4] memory users = [
+            address(0xA1),
+            address(0xA2),
+            address(0xA3),
+            address(0xA4)
+        ];
+
+        for (uint256 i = 0; i < users.length; i++) {
+            assertLe(
+                vault.maxWithdraw(users[i]),
+                vault.totalAssets()
+            );
+        }
+    }
+
+    // INVARIANT 5:
+    // Strategy accounting must never exceed the vault's total reported assets.
+    function invariant_StrategyAssetsAreIncluded() public view {
+        uint256 strategyAssets;
+
+        for (uint256 i = 0; i < 3; i++) {
+            strategyAssets += IStrategy(
+                address(vault.strategies(i))
+            ).totalAssets(address(vault));
+        }
+
+        assertLe(strategyAssets, vault.totalAssets());
+    }
 }

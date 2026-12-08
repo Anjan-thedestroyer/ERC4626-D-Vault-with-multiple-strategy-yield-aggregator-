@@ -1,145 +1,254 @@
 # ERC-4626 Yield Aggregator Vault
 
-A fully on-chain, tokenised yield aggregator built on Solidity. Depositors earn yield by contributing capital to a vault that autonomously scores, ranks, and routes funds to whichever of its plugged-in strategies is performing best at any given moment — all while remaining ERC-4626 compliant and reentrancy-safe.
+A Solidity-based, tokenized yield aggregator that autonomously evaluates, ranks, and allocates capital across multiple registered strategies. Built around the ERC-4626 tokenized vault standard, the protocol includes management fee accounting, permissionless strategy rebalancing, withdrawal prioritization, and protection against common vault vulnerabilities.
 
 ---
 
 ## Overview
 
-Most yield aggregators either hard-code a single strategy or require off-chain keepers to decide where capital should go. This vault handles allocation entirely on-chain. Every time capital is deployed, the vault runs a scoring function across all registered strategies and directs funds to the winner. Rebalancing is permissionless — anyone can trigger it — which means the vault stays responsive to changing market conditions without relying on a centralised bot or admin.
+Most yield aggregators either hard-code a single strategy or rely on off-chain keepers to decide where capital should be allocated.
 
-The core idea is simple: give the vault a standardised interface that every strategy must implement, define a scoring formula that balances return against risk and liquidity, and let the math decide.
+This vault handles strategy selection on-chain. Whenever capital is deployed, the vault evaluates its registered strategies using performance, liquidity, risk, and cost metrics before directing funds to the highest-scoring strategy.
 
----
+Rebalancing is permissionless, allowing anyone to update the strategy ranking without relying on a centralized operator.
+
+The core idea is simple: provide a standardized interface for strategies, define a scoring mechanism that balances yield against risk and liquidity, and let the vault determine where capital should go.
 
 ## Architecture
 
-```
+```text
 ┌──────────────────────────────────────────────────┐
 │                   Vault.sol                      │
+│                                                  │
 │  ERC-4626 · Ownable · ReentrancyGuard            │
 │                                                  │
 │  ┌────────────┐  ┌────────────┐  ┌────────────┐  │
-│  │ Strategy A │  │ Strategy B │  │  StrategyC │  │
-│  │ IStrategy  │  │ IStrategy  │  │  ...       │  │
+│  │ Strategy A │  │ Strategy B │  │ Strategy C │  │
+│  │ IStrategy  │  │ IStrategy  │  │ IStrategy  │  │
 │  └────────────┘  └────────────┘  └────────────┘  │
 │                                                  │
 │  Scoring: APY + Liquidity − Risk − Cost          │
-│  Always routes new capital → best strategy       │
-│  Withdrawals drain worst strategy first          │
+│                                                  │
+│  Capital allocation → Highest-scoring strategy  │
+│  Withdrawals → Worst-performing strategy first  │
 └──────────────────────────────────────────────────┘
+```
+
+### Repository Structure
+
+```text
+/
+├── Smart-Contract/
+│   ├── src/
+│   │   ├── Vault.sol              # Core ERC-4626 vault
+│   │   ├── Strategy.sol           # Mock strategy implementation
+│   │   ├── Token.sol              # Mock ERC-20 underlying asset
+│   │   └── ReentrantAttack.sol    # Reentrancy attack test contract
+│   │
+│   ├── test/
+│   │   ├── Vault_aggregator.t.sol # Unit, fuzz and security tests
+│   │   └── invarient/
+│   │       ├── handler.sol        # Randomized protocol interactions
+│   │       └── Invarient.t.sol    # Protocol invariant properties
+│   │
+│   ├── script/                    # Deployment scripts
+│   ├── lib/                       # Foundry dependencies
+│   ├── foundry.toml
+│   └── foundry.lock
+│
+└── vault-client/                  # Optional Web3 frontend
 ```
 
 ### Contracts
 
-| Contract | Purpose |
+| Contract | Responsibility |
 |---|---|
-| `Vault.sol` | The core ERC-4626 vault. Manages deposits, withdrawals, fee accrual, and strategy routing. |
-| `Strategy.sol` | A mock strategy implementing `IStrategy`. Used for testing profit/loss scenarios. |
-| `Token.sol` | A mintable/burnable ERC-20 (MTK) used as the underlying asset in tests. |
+| `Vault.sol` | Core ERC-4626 vault. Handles deposits, withdrawals, share accounting, fees, and strategy allocation. |
+| `Strategy.sol` | Mock strategy implementing `IStrategy`, with controllable profit and loss simulation. |
+| `Token.sol` | Mock ERC-20 token (MTK) used as the vault's underlying asset in testing. |
+| `ReentrantAttack.sol` | Attack contract used to test reentrancy protection. |
 
 ---
 
 ## How It Works
 
-### Deposits & Share Issuance
+### 1. Deposits and Share Issuance
 
-When a user deposits tokens, the vault first settles any accrued management fees (by minting new shares to the owner), then calculates and issues shares based on the current exchange rate. This ensures fee dilution is always reflected in the share price before new depositors enter.
+When a user deposits assets, the vault first settles any accrued management fees by minting shares to the owner. It then calculates the shares owed to the depositor using the current exchange rate.
 
-```
+Conceptually:
+
+```text
 shares = assets × totalSupply / totalAssets
 ```
 
-If the vault has no shares yet, the exchange rate starts at a clean 1:1 (`1e18`), so the first depositor always gets a fair deal.
+The actual implementation uses OpenZeppelin's ERC-4626 conversion mechanism, including virtual assets and shares.
 
-### Strategy Scoring & Rebalancing
+This ensures that accrued management fees are reflected in the share accounting before new depositors enter the vault.
 
-Each strategy exposes four metrics through the `IStrategy` interface:
+### 2. ERC-4626 Inflation Attack Protection
+
+ERC-4626 vaults can be vulnerable to first-depositor inflation attacks.
+
+In a typical attack, an attacker:
+1. Makes a very small initial deposit.
+2. Donates additional assets directly to the vault.
+3. Inflates the apparent share price.
+4. Causes a subsequent depositor to receive fewer shares than expected, potentially rounding their deposit down to zero.
+
+This vault uses a decimals offset of `3` to mitigate this attack through OpenZeppelin's virtual asset and virtual share mechanism.
 
 ```solidity
-function apy()            external view returns (uint256);
-function riskScore()      external view returns (uint256);
-function liquidityScore() external view returns (uint256);
-function cost()           external view returns (uint256);
-```
-
-The vault scores them with this formula:
-
-```
-score = apy + liquidityScore − riskScore − cost
-```
-
-Higher APY and liquidity push the score up. Higher risk and operational cost drag it down. The strategy with the highest score becomes `activeStrategyId`. The full ranking (worst → best) is stored in `strategyOrder`, which drives the withdrawal logic.
-
-`rebalance()` is intentionally public — there's no access control on it — so anyone can update the ranking at any time without needing to wait for an owner transaction.
-
-### Capital Deployment
-
-When `invest()` is called by the owner, the vault:
-
-1. Calls `rebalance()` to make sure the active strategy is current.
-2. Takes 70% of its idle balance (`INVEST_PERCENTAGE = 70`).
-3. Issues a precise `forceApprove` to the active strategy for exactly that amount.
-4. Verifies via a before/after balance check that the strategy consumed exactly what was approved.
-5. Revokes the allowance immediately after to prevent stale approvals.
-
-The 30% idle buffer ensures small withdrawals can be serviced without touching any strategy at all — reducing gas costs and latency for regular users.
-
-### Withdrawals
-
-User withdrawals try the idle balance first. If that's not enough, the vault sweeps through strategies in worst-to-best order, pulling only what's needed from each. This means the best-performing strategy is the last one touched, preserving its position as long as possible.
-
-```
-if (vaultBalance < requested) {
-    for each strategy (worst → best):
-        pull min(needed, strategyBalance)
-        stop when we have enough
+function _decimalsOffset() internal pure override returns (uint8) {
+    return 3;
 }
 ```
 
-Slippage is handled correctly — the vault tracks actual received amounts (`balAfter - balBefore`) rather than assuming strategies always return what they're asked for.
+The conversion mechanism conceptually uses:
 
-### Management Fee
-
-The vault charges a continuous annual management fee expressed in basis points (e.g. `200` = 2%). Rather than transferring tokens, fees are collected by minting new shares to the owner — the standard approach for ERC-4626 vaults, as it dilutes existing holders proportionally rather than requiring a token pull.
-
+```text
+shares = assets × (totalSupply + 10³)
+         / (totalAssets + 1)
 ```
+
+The virtual quantities make donation-based share price manipulation substantially more expensive and reduce the effectiveness of the classic first-depositor inflation attack.
+
+An adversarial test models the attack sequence and verifies that the victim receives non-zero shares with non-zero asset value.
+
+### 3. Strategy Scoring and Rebalancing
+
+Each registered strategy exposes four performance metrics through the `IStrategy` interface:
+
+```solidity
+function apy() external view returns (uint256);
+
+function riskScore() external view returns (uint256);
+
+function liquidityScore() external view returns (uint256);
+
+function cost() external view returns (uint256);
+```
+
+The vault evaluates strategies using:
+
+```text
+score = apy + liquidityScore - riskScore - cost
+```
+
+- Higher APY increases the score.
+- Higher liquidity increases the score.
+- Higher risk decreases the score.
+- Higher operational cost decreases the score.
+
+The strategy with the highest score becomes the active strategy, identified by `activeStrategyId`.
+
+The complete ranking is maintained in `strategyOrder`, ordered from worst to best. This ranking is also used by the withdrawal mechanism.
+
+`rebalance()` is permissionless. Anyone can call it to recalculate the strategy ranking without requiring an owner transaction.
+
+### 4. Capital Deployment
+
+The owner calls `invest()` to deploy idle capital.
+
+The vault:
+
+1. Calls `rebalance()` to update the strategy ranking.
+2. Calculates 70% of its available idle balance.
+3. Approves the active strategy for exactly the investment amount using `forceApprove`.
+4. Calls the strategy's investment function.
+5. Verifies the actual token balance change to ensure the approved amount was consumed.
+6. Revokes the strategy allowance after the operation.
+
+The vault retains the remaining 30% as an idle liquidity buffer.
+
+This reduces the need to interact with strategies for smaller withdrawals, although the available buffer does not guarantee that every withdrawal can be serviced without strategy interaction.
+
+### 5. Withdrawals
+
+Withdrawals first use the vault's available idle assets.
+
+If the idle balance is insufficient, the vault retrieves the remaining amount from registered strategies in worst-to-best order.
+
+Conceptually:
+
+```text
+if (vaultBalance < requestedAssets) {
+    for each strategy (worst → best) {
+        needed = requestedAssets - vaultBalance;
+
+        pull min(needed, strategyBalance);
+
+        stop when enough assets are available;
+    }
+}
+```
+
+The vault tracks actual received amounts using before-and-after token balance checks rather than assuming a strategy always returns the requested amount.
+
+This prioritizes retaining capital in higher-ranked strategies for as long as possible.
+
+### 6. Management Fee
+
+The vault charges an annual management fee expressed in basis points.
+
+For example:
+
+```text
+200 basis points = 2% annually
+```
+
+Rather than transferring underlying assets, the vault collects fees by minting additional shares to the owner.
+
+The conceptual time-weighted fee calculation is:
+
+```text
 annualFee = totalSupply × managementFee / 10,000
+
 feeAmount = annualFee × timeElapsed / 365 days
 ```
 
-Fees are settled at the top of every user-facing function (`deposit`, `mint`, `redeem`, `withdraw`) so the share price is always current before any user action.
+Fee settlement occurs before user-facing ERC-4626 operations, ensuring that accrued fees are reflected in the share accounting.
 
----
-
-## Security Considerations
-
-- **Reentrancy protection** — All state-changing public functions use OpenZeppelin's `ReentrancyGuard`.
-- **SafeERC20** — All token transfers go through `SafeERC20` to handle non-standard tokens (e.g. USDT's approval quirks are handled with `forceApprove`).
-- **Exact-amount verification** — The `invest()` function confirms the strategy consumed precisely the approved amount via a balance delta check, preventing any discrepancy from silently passing.
-- **Allowance hygiene** — Approvals are set to exactly the invest amount and zeroed out immediately afterward.
-- **Withdrawal ordering** — Draining worst-performing strategies first means a sudden withdrawal won't destroy the vault's most productive position.
-- **Zero-value guards** — Deposits, mints, redeems, and withdrawals all revert on zero-amount calls.
+Minting shares instead of transferring tokens allows fee collection even when the vault has little or no idle liquidity.
 
 ---
 
 ## IStrategy Interface
 
-Any strategy plugged into this vault must implement the following interface:
+Every strategy integrated with the vault must implement the following interface:
 
 ```solidity
 interface IStrategy {
     function invest(uint256 amount) external;
-    function withdraw(uint256 amount) external returns (uint256);
+
+    function withdraw(uint256 amount)
+        external
+        returns (uint256);
+
     function apy() external view returns (uint256);
+
     function riskScore() external view returns (uint256);
+
     function liquidityScore() external view returns (uint256);
+
     function cost() external view returns (uint256);
-    function totalAssets(address owner) external view returns (uint256);
+
+    function totalAssets(address owner)
+        external
+        view
+        returns (uint256);
 }
 ```
 
-This makes the vault modular. New strategies — lending protocols, LP positions, staking vaults — can be swapped in as long as they conform to this interface.
+This abstraction separates the vault's accounting and allocation logic from individual strategy implementations.
+
+Potential integrations include:
+- Lending protocols.
+- Liquidity provider positions.
+- Staking strategies.
+- Other ERC-20-compatible yield-generating protocols.
+
+The current implementation uses three registered mock strategies to demonstrate the architecture.
 
 ---
 
@@ -149,85 +258,266 @@ This makes the vault modular. New strategies — lending protocols, LP positions
 
 | Function | Access | Description |
 |---|---|---|
-| `deposit(assets, receiver)` | Public | Deposit tokens, receive shares. |
-| `mint(shares, receiver)` | Public | Mint a specific share count, pull required tokens. |
-| `withdraw(assets, receiver, owner)` | Public | Burn shares, receive exact token amount. |
-| `redeem(shares, receiver, owner)` | Public | Burn shares, receive proportional tokens. |
-| `invest()` | Owner | Deploy 70% of idle balance to the best strategy. |
-| `rebalance()` | Public | Re-score strategies and update the active one. |
-| `setStrategies(strats)` | Owner | Register the three strategies. |
-| `setManagementFee(newFee)` | Owner | Update the annual fee in basis points. |
-| `getVaultInfo()` | View | Returns asset, totalAssets, totalSupply, exchange rate, and fee. |
-| `activeStrategy()` | View | Returns the address of the currently ranked best strategy. |
+| `deposit(assets, receiver)` | Public | Deposits assets and issues vault shares. |
+| `mint(shares, receiver)` | Public | Mints a specified number of shares. |
+| `withdraw(assets, receiver, owner)` | Public | Withdraws an exact asset amount. |
+| `redeem(shares, receiver, owner)` | Public | Redeems shares for their corresponding asset value. |
+| `invest()` | Owner | Deploys 70% of idle assets to the highest-ranked strategy. |
+| `rebalance()` | Public | Recalculates strategy scores and ranking. |
+| `setStrategies(strats)` | Owner | Registers the three strategies. |
+| `setManagementFee(newFee)` | Owner | Updates the annual management fee. |
+| `getVaultInfo()` | View | Returns vault information, including assets, supply, exchange rate, and fee. |
+| `activeStrategy()` | View | Returns the currently selected strategy address. |
 
-### Strategy (Mock)
+### Strategy
 
 | Function | Description |
 |---|---|
 | `invest(amount)` | Accepts capital from the vault. |
-| `withdraw(amount)` | Returns capital to the vault. |
-| `simulateProfit(amount)` | Mints tokens to fake yield — test only. |
-| `simulateLoss(amount)` | Burns tokens to fake a hack or loss — test only. |
+| `withdraw(amount)` | Returns assets to the vault. |
+| `simulateProfit(amount)` | Simulates yield generation for testing. |
+| `simulateLoss(amount)` | Simulates a strategy loss for testing. |
+
+The profit and loss simulation functions are intended for the mock strategy and testing environment, not real yield generation.
+
+---
+
+## Security Considerations
+
+The implementation incorporates several security measures:
+
+- **Reentrancy protection:** Uses OpenZeppelin's `ReentrancyGuard` on protected state-changing operations.
+- **SafeERC20:** Uses safe token transfer operations to handle non-standard ERC-20 behavior.
+- **Approval handling:** Uses `forceApprove` to support tokens with non-standard approval requirements.
+- **Exact-amount verification:** Checks token balance changes during capital deployment.
+- **Allowance hygiene:** Grants precise strategy allowances and revokes them after investment.
+- **Inflation attack mitigation:** Uses ERC-4626 virtual assets and shares through a decimals offset of `3`.
+- **Withdrawal prioritization:** Retrieves assets from lower-ranked strategies before higher-ranked strategies.
+- **Zero-value validation:** Rejects zero-value operations where required by the implementation.
+- **Automated testing:** Includes unit, fuzz, adversarial, and handler-based invariant tests.
+
+These measures reduce common implementation risks but do not replace a professional security audit or the risk assessment required before integrating real external strategies.
+
+---
+
+## Testing
+
+The smart contracts use Foundry for unit testing, fuzz testing, security testing, and invariant testing.
+
+### Unit and Fuzz Testing
+
+The main test suite is located at:
+
+```text
+Smart-Contract/test/Vault_aggregator.t.sol
+```
+
+It covers core ERC-4626 functionality, strategy management, capital allocation, fee accounting, and withdrawal behavior.
+
+### Inflation Attack Test
+
+The test suite includes an adversarial first-depositor inflation attack scenario.
+
+The test:
+1. Makes a minimal initial deposit from an attacker.
+2. Donates assets directly to the vault.
+3. Simulates a victim depositing into the manipulated vault.
+4. Checks that the victim receives non-zero shares with non-zero asset value.
+5. Checks that the attacker cannot recover their original deposit and donation in full.
+
+### Invariant Testing
+
+The project includes handler-based invariant testing using Foundry.
+
+```text
+Smart-Contract/test/
+└── invarient/
+    ├── handler.sol
+    └── Invarient.t.sol
+```
+
+**`handler.sol`**
+
+Defines randomized protocol interactions, including:
+
+- Deposits.
+- Withdrawals and redemptions.
+- Capital investment.
+- Strategy rebalancing.
+- Simulated strategy profits and losses.
+- Time advancement to exercise management fee accrual.
+
+**`Invarient.t.sol`**
+
+Deploys the vault and mock strategies, configures the handler as the invariant target, and verifies protocol-wide accounting properties across randomized transaction sequences.
+
+#### Invariants Checked
+
+| Invariant | Property |
+|---|---|
+| Share backing | The value of outstanding shares does not exceed reported vault assets. |
+| Asset accounting | `totalAssets()` equals idle assets plus strategy-managed assets. |
+| User share backing | Individual user share values do not exceed total vault assets. |
+| Withdrawal limits | A user's maximum withdrawable assets do not exceed total vault assets. |
+| Strategy accounting | Strategy-managed assets are included in the vault's reported total assets. |
+
+These properties help detect accounting inconsistencies and unexpected behavior across sequences of transactions.
+
+### Running Tests
+
+From the `Smart-Contract` directory:
+
+```bash
+# Compile contracts
+forge build
+
+# Run all tests
+forge test -vv
+
+# Run the main vault test suite
+forge test --match-contract vaultAggregatorTest -vvv
+
+# Run invariant tests
+forge test --match-contract VaultInvariantTest -vvv
+
+# Run the inflation attack test
+forge test --match-test testInflationAttackMitigatedByDecimalsOffset -vvvv
+```
+
+The invariant configuration can be adjusted in `foundry.toml`:
+
+```toml
+[invariant]
+runs = 256
+depth = 100
+fail_on_revert = false
+```
 
 ---
 
 ## Tech Stack
 
-- **Solidity** `^0.8.20`
-- **OpenZeppelin Contracts** — ERC20, ERC4626, Ownable, ReentrancyGuard, SafeERC20
-- Designed to be tested with **Hardhat** or **Foundry**
+| Technology | Purpose |
+|---|---|
+| Solidity `^0.8.20` | Smart contract development |
+| OpenZeppelin Contracts | ERC-20, ERC-4626, Ownable, ReentrancyGuard, SafeERC20 |
+| Foundry | Compilation, unit testing, fuzz testing, and invariant testing |
+| Forge Std | Test utilities, assertions, and invariant handlers |
 
 ---
 
 ## Local Setup
 
+### Prerequisites
+
+- Git
+- Foundry
+- Node.js and npm (if using the optional frontend)
+
+### Installation
+
 ```bash
-# Install dependencies
-npm install
+git clone <repository-url>
 
-# Compile
-npx hardhat compile
-
-# Run tests
-npx hardhat test
+cd <repository-folder>/Smart-Contract
 ```
 
-Or with Foundry:
+Install Foundry dependencies if they are not already included:
 
 ```bash
 forge install
+```
+
+### Build
+
+```bash
 forge build
+```
+
+### Test
+
+```bash
 forge test -vv
+```
+
+### Run Invariant Tests
+
+```bash
+forge test --match-contract VaultInvariantTest -vvv
 ```
 
 ---
 
-## Design Decisions Worth Noting
+## Design Decisions
 
-**Why 70/30 idle buffer?**  
-Requiring every deposit to be immediately invested would make small withdrawals expensive (they'd always need to touch a strategy). Keeping 30% liquid means most withdrawals cost a simple ERC-20 transfer rather than a strategy interaction.
+### Why a 70/30 Idle Buffer?
 
-**Why is `rebalance()` permissionless?**  
-If rebalancing were owner-only, the vault could become misconfigured relative to current market conditions until the owner acts. Making it public means anyone — including MEV bots, users, or automated scripts — can keep the vault optimal. There's no harm in calling it frequently.
+Deploying every deposited asset immediately would require strategy interactions for even small withdrawals.
 
-**Why mint shares for fees instead of pulling tokens?**  
-Taking fees as minted shares means there are no token transfers required and the mechanism works even if the vault's idle balance is zero. It also makes the fee accounting transparent and auditable directly from share supply history.
+Retaining 30% of idle assets allows the vault to service smaller withdrawals directly when sufficient liquidity is available.
 
-**Why bubble sort for strategy ranking?**  
-With exactly three strategies, a bubble sort is three comparisons. There's no reason to add complexity here — it's readable, correct, and cheap.
+### Why Is Rebalancing Permissionless?
+
+An owner-only rebalancing function would make the protocol dependent on the owner's availability.
+
+Permissionless rebalancing allows users, automated scripts, or other external actors to update the strategy ranking without requiring privileged access.
+
+### Why Mint Shares for Management Fees?
+
+Minting shares avoids the need to transfer underlying tokens to collect fees.
+
+It also allows the fee mechanism to operate when the vault has no idle token balance, while reflecting the fee through share dilution.
+
+### Why Withdraw From the Worst Strategy First?
+
+The withdrawal mechanism prioritizes retrieving assets from lower-ranked strategies.
+
+This helps preserve capital in higher-ranked strategies when withdrawals can be fulfilled without touching every strategy.
+
+### Why Use a Decimals Offset?
+
+ERC-4626 vaults can be vulnerable to donation-based share inflation attacks, particularly when the first deposit is very small.
+
+Using virtual assets and shares through a decimals offset makes the attack substantially more expensive and protects subsequent depositors against the classic first-depositor scenario.
+
+### Why Bubble Sort?
+
+The current implementation uses exactly three registered strategies.
+
+For this small fixed set, bubble sort provides a straightforward and inexpensive way to maintain the ranking without introducing unnecessary algorithmic complexity.
 
 ---
 
 ## What This Demonstrates
 
-This project was built to showcase practical DeFi engineering skills:
+This project demonstrates practical DeFi and smart contract engineering skills:
 
-- Implementing the **ERC-4626 tokenised vault standard** from scratch, including all four entry points (`deposit`, `mint`, `withdraw`, `redeem`).
-- Designing a **modular strategy system** using a clean interface, making the vault extensible without touching core logic.
-- Writing **fee mechanics** that are economically correct (share dilution, time-weighted accrual) and DoS-resistant.
-- Thinking carefully about **withdrawal ordering** to protect the vault's best-performing capital.
-- Applying **security best practices** — reentrancy guards, SafeERC20, exact-amount verification, allowance hygiene — throughout.
-- Building **test infrastructure** with controllable mock contracts that can simulate real-world events like protocol hacks and yield generation.
+- Implementing the **ERC-4626 tokenized vault standard**, including `deposit`, `mint`, `withdraw`, and `redeem`.
+- Designing a **multi-strategy allocation architecture** using a standardized Solidity interface.
+- Implementing **on-chain strategy scoring and ranking** based on yield, liquidity, risk, and cost.
+- Developing **time-weighted management fee mechanics** using share dilution.
+- Implementing **worst-to-best strategy withdrawal routing**.
+- Applying **ERC-4626 inflation attack mitigation** through virtual assets and shares.
+- Writing adversarial tests for first-depositor inflation scenarios.
+- Building **Foundry unit, fuzz, and invariant tests**.
+- Testing protocol behavior across randomized sequences of deposits, withdrawals, investments, strategy losses, and time-dependent fee accrual.
+- Applying security-conscious token approval, transfer, and reentrancy protection patterns.
+
+---
+
+## Limitations and Future Improvements
+
+The current project uses mock strategies to demonstrate the allocation architecture. It does not yet represent a production yield aggregator connected to audited external lending or staking protocols.
+
+Potential future improvements include:
+
+- Integrating real lending and yield-generating protocols.
+- Adding strategy-specific liquidity and withdrawal constraints.
+- Introducing oracle-based performance and risk data.
+- Implementing more sophisticated strategy allocation and risk management.
+- Expanding invariant properties and testing against malicious strategy implementations.
+- Conducting independent smart contract security audits.
+- Deploying and monitoring the protocol on a public testnet.
 
 ---
 
